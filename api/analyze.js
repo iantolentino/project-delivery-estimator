@@ -1,16 +1,29 @@
-const ALLOWED_COMPLEXITY = new Set(["simple", "standard", "complex"]);
-const ALLOWED_LEVELS = new Set(["mvp", "production", "scalable"]);
+const Estimate = require("../lib/estimate.js");
+
+// Single source of truth: these enums, the allowed contingency values, and the
+// duration guardrails all come from lib/estimate.js, so the serverless function
+// and the browser validator cannot drift apart.
+const ALLOWED_COMPLEXITY = new Set(Object.keys(Estimate.COMPLEXITY_OPTIONS));
+const ALLOWED_LEVELS = new Set(Object.keys(Estimate.PRESETS));
 const DELIVERY_LABELS = {
   mvp: "MVP recommended",
   production: "Production-ready recommended",
   scalable: "Scalable recommended",
 };
-const CONTINGENCY_OPTIONS = new Set([10, 15, 20, 30]);
-const DURATION_BOUNDS = {
-  mvp: [8.5, 17.5],
-  production: [13.5, 30],
-  scalable: [20.5, 50],
-};
+const CONTINGENCY_OPTIONS = new Set(Estimate.BUFFER_OPTIONS);
+const DURATION_BOUNDS = Estimate.DURATION_BOUNDS;
+
+// ---- Rate limiting ----
+// This window lives in the memory of a single serverless instance, so it is a
+// courtesy throttle rather than a hard guarantee: instances do not share state
+// and a cold start clears it. It is bounded so a long-lived instance cannot grow
+// without limit, and it is only charged once a request is known to be valid and
+// non-cross-site, so malformed traffic cannot exhaust a caller's allowance.
+// A durable limit needs a shared store (for example Vercel KV or Upstash Redis).
+
+const RATE_LIMIT_WINDOW_MS = 3_600_000;
+const RATE_LIMIT_MAX_REQUESTS = 10;
+const RATE_LIMIT_MAX_CLIENTS = 5_000;
 
 const buckets = globalThis.__deliveryEstimatorRateBuckets || new Map();
 globalThis.__deliveryEstimatorRateBuckets = buckets;
@@ -30,16 +43,53 @@ function cleanList(value) {
     .slice(0, 5);
 }
 
+function clientKey(request) {
+  const forwarded = String(request.headers["x-forwarded-for"] || "");
+  const first = forwarded.split(",")[0].trim();
+  return first || String(request.headers["x-real-ip"] || "").trim() || "unknown";
+}
+
 function isRateLimited(request) {
-  const forwarded = String(request.headers["x-forwarded-for"] || "unknown");
-  const client = forwarded.split(",")[0].trim();
+  const client = clientKey(request);
   const now = Date.now();
-  const recent = (buckets.get(client) || []).filter((time) => time > now - 3_600_000);
-  if (recent.length >= 10) return true;
+  const cutoff = now - RATE_LIMIT_WINDOW_MS;
+  const recent = (buckets.get(client) || []).filter((time) => time > cutoff);
+
+  if (recent.length >= RATE_LIMIT_MAX_REQUESTS) {
+    buckets.set(client, recent);
+    return true;
+  }
+
   recent.push(now);
   buckets.set(client, recent);
+
+  // Drop clients whose window has fully expired so the map cannot grow forever.
+  if (buckets.size > RATE_LIMIT_MAX_CLIENTS) {
+    for (const [key, times] of buckets) {
+      const kept = times.filter((time) => time > cutoff);
+      if (kept.length === 0) buckets.delete(key);
+      else buckets.set(key, kept);
+    }
+  }
   return false;
 }
+
+// Browsers send Sec-Fetch-Site, but it can be absent (older clients, some
+// proxies) and the header is client-controlled, so Origin is checked as well and
+// compared against the Host the request actually arrived on.
+function isCrossSite(request) {
+  const site = String(request.headers["sec-fetch-site"] || "").toLowerCase();
+  if (site && !["same-origin", "same-site", "none"].includes(site)) return true;
+
+  const origin = String(request.headers.origin || "").trim();
+  if (!origin) return false;
+  try {
+    return new URL(origin).host !== String(request.headers.host || "").trim();
+  } catch (error) {
+    return true;
+  }
+}
+
 
 module.exports = async function handler(request, response) {
   if (request.method !== "POST") {
@@ -47,13 +97,8 @@ module.exports = async function handler(request, response) {
     return send(response, 405, { error: "Only POST requests are allowed." });
   }
 
-  const fetchSite = String(request.headers["sec-fetch-site"] || "").toLowerCase();
-  if (fetchSite && !["same-origin", "same-site", "none"].includes(fetchSite)) {
+  if (isCrossSite(request)) {
     return send(response, 403, { error: "Cross-site requests are not allowed." });
-  }
-
-  if (isRateLimited(request)) {
-    return send(response, 429, { error: "Hourly AI analysis limit reached. Please try again later." });
   }
 
   let body;
@@ -77,19 +122,25 @@ module.exports = async function handler(request, response) {
     return send(response, 503, { error: "Gemini is not configured on the server." });
   }
 
+  // Charged only once the request is well formed, non-cross-site, and the service
+  // is configured, so malformed or hostile traffic cannot burn the allowance.
+  if (isRateLimited(request)) {
+    return send(response, 429, { error: "Hourly AI analysis limit reached. Please try again later." });
+  }
+
   const schema = {
     type: "object",
     properties: {
-      complexity: { type: "string", enum: ["simple", "standard", "complex"] },
-      delivery_level: { type: "string", enum: ["mvp", "production", "scalable"] },
+      complexity: { type: "string", enum: [...ALLOWED_COMPLEXITY] },
+      delivery_level: { type: "string", enum: [...ALLOWED_LEVELS] },
       confidence: { type: "integer", minimum: 0, maximum: 100 },
-      duration_low_weeks: { type: "number", minimum: 4, maximum: 60 },
-      duration_high_weeks: { type: "number", minimum: 4, maximum: 60 },
-      recommended_contingency: { type: "integer", enum: [10, 15, 20, 30] },
+      duration_low_weeks: { type: "number", minimum: Estimate.DURATION_LIMITS.min, maximum: Estimate.DURATION_LIMITS.max },
+      duration_high_weeks: { type: "number", minimum: Estimate.DURATION_LIMITS.min, maximum: Estimate.DURATION_LIMITS.max },
+      recommended_contingency: { type: "integer", enum: [...CONTINGENCY_OPTIONS].sort((a, b) => a - b) },
       summary: { type: "string" },
-      reasons: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 5 },
-      risks: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 5 },
-      missing_specifications: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 5 },
+      reasons: { type: "array", items: { type: "string" }, minItems: 2, maxItems: Estimate.ANALYSIS_LIMITS.listItems },
+      risks: { type: "array", items: { type: "string" }, minItems: 2, maxItems: Estimate.ANALYSIS_LIMITS.listItems },
+      missing_specifications: { type: "array", items: { type: "string" }, minItems: 2, maxItems: Estimate.ANALYSIS_LIMITS.listItems },
       suggested_scope: { type: "string" },
     },
     required: ["complexity", "delivery_level", "confidence", "duration_low_weeks", "duration_high_weeks", "recommended_contingency", "summary", "reasons", "risks", "missing_specifications", "suggested_scope"],
@@ -114,24 +165,63 @@ Return concise, client-safe language in the requested JSON schema.`;
       body: JSON.stringify({
         model,
         input: `${instructions}\n\nProject: ${projectName}\n\nSpecification:\n${description}`,
-        response_format: [{ type: "text", mime_type: "application/json", schema }],
+        // The documented form is a single ResponseFormat object (an array is also
+        // accepted). `store: false` keeps client project briefs out of the stored
+        // interaction history, which the Interactions API keeps by default.
+        response_format: { type: "text", mime_type: "application/json", schema },
+        store: false,
       }),
       signal: controller.signal,
     });
 
-    const geminiPayload = await geminiResponse.json();
+    const rawBody = await geminiResponse.text();
+    let geminiPayload = null;
+    try {
+      geminiPayload = JSON.parse(rawBody);
+    } catch (error) {
+      geminiPayload = null;
+    }
+
     if (!geminiResponse.ok) {
-      console.error("Gemini analysis failed", geminiResponse.status, geminiPayload?.error?.message || "Unknown error");
+      const detail = geminiPayload?.error?.message || rawBody.slice(0, 300) || "Unknown error";
+      console.error("Gemini analysis failed", geminiResponse.status, detail);
+      if (geminiResponse.status === 429) {
+        return send(response, 502, { error: "Gemini quota or rate limit reached. Please try again later." });
+      }
+      if (geminiResponse.status === 401 || geminiResponse.status === 403) {
+        return send(response, 502, { error: "Gemini rejected the API key. Check GEMINI_API_KEY for this deployment." });
+      }
+      if (geminiResponse.status === 404) {
+        return send(response, 502, { error: `The configured Gemini model is unavailable. Check GEMINI_MODEL (currently "${model}").` });
+      }
+      if (geminiResponse.status === 400) {
+        return send(response, 502, { error: "Gemini rejected the analysis request. Check the server logs for the response detail." });
+      }
       return send(response, 502, { error: "Gemini could not complete the analysis. Check the API key, model, and account limits." });
     }
 
-    const content = (geminiPayload.steps || [])
-      .filter((step) => step.type === "model_output")
-      .flatMap((step) => step.content || [])
+    if (!geminiPayload) {
+      console.error("Gemini returned a non-JSON response", geminiResponse.status);
+      return send(response, 502, { error: "Gemini returned an unreadable response. Please try again." });
+    }
+
+    // Read only the LAST model_output step. Gemini may emit more than one (for
+    // example a prose preamble followed by the JSON), and joining every text part
+    // in the interaction would concatenate that preamble onto the payload and make
+    // JSON.parse throw.
+    const outputSteps = (geminiPayload.steps || []).filter((step) => step.type === "model_output");
+    const content = (outputSteps.at(-1)?.content || [])
       .filter((part) => part.type === "text")
       .map((part) => part.text || "")
       .join("");
-    const analysis = JSON.parse(content);
+
+    let analysis;
+    try {
+      analysis = JSON.parse(content);
+    } catch (error) {
+      console.error("Gemini returned content that is not JSON", content.slice(0, 300));
+      return send(response, 502, { error: "Gemini returned an unreadable recommendation. Please try again." });
+    }
     const complexity = String(analysis.complexity || "").toLowerCase();
     const deliveryLevel = String(analysis.delivery_level || "").toLowerCase();
     const reasons = cleanList(analysis.reasons);

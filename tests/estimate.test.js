@@ -4,7 +4,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const Estimate = require("../lib/estimate.js");
 
-const { localDate, isoDate, addDays, nextMonday, formatDate, formatDuration, formatRange, formatRelativeRange, adjustedWeeks, adjustedRange, demoAnalysis, normalizeAnalysis, encodeStateToQuery, decodeStateFromQuery, PRESETS, COMPLEXITY_OPTIONS, TEAM_OPTIONS } = Estimate;
+const { localDate, isoDate, addDays, nextMonday, formatDate, formatDuration, formatRange, formatRelativeRange, adjustedWeeks, adjustedRange, demoAnalysis, normalizeAnalysis, encodeStateToQuery, decodeStateFromQuery, toBase64Url, fromBase64Url, halfWeek, DURATION_BOUNDS, PRESETS, COMPLEXITY_OPTIONS, TEAM_OPTIONS, BUFFER_OPTIONS } = Estimate;
 
 // ---- Date math ----
 
@@ -253,4 +253,81 @@ test("encoded URLs stay reasonably short for sharing", () => {
   };
   const queryString = encodeStateToQuery(state);
   assert.ok(queryString.length < 1800, `query length ${queryString.length}`);
+});
+
+// ---- Base64url codec ----
+
+test("toBase64Url emits the URL-safe alphabet with no padding", () => {
+  // 0xFB 0xFF would encode to "+/" in standard base64; pick text that produces
+  // both a '+' and a '/' so the substitution is actually exercised.
+  const encoded = toBase64Url("ÿÿÿ>??>>");
+  assert.doesNotMatch(encoded, /[+/=]/, `unexpected standard-base64 characters in ${encoded}`);
+  assert.match(encoded, /^[A-Za-z0-9_-]+$/);
+});
+
+test("base64url round-trips non-ASCII text", () => {
+  for (const value of ["café ünïcode — ✓", "日本語のテキスト", "plain ascii", "emoji 🚀🚀", ""]) {
+    assert.equal(fromBase64Url(toBase64Url(value)), value, `round trip failed for ${JSON.stringify(value)}`);
+  }
+});
+
+test("fromBase64Url still decodes standard base64 so older shared links keep working", () => {
+  const standard = Buffer.from("legacy payload", "utf8").toString("base64");
+  assert.equal(fromBase64Url(standard), "legacy payload");
+});
+
+test("a shared link built from non-ASCII analysis text survives a round trip", () => {
+  const state = {
+    project: "Café System — 日本語",
+    start: "2026-10-05",
+    tier: "production",
+    complexity: "standard",
+    team: "small",
+    buffer: 15,
+    hasAnalysis: true,
+    isDemo: false,
+    brief: "Handles café orders — 日本語菜单 with emoji 🚀.",
+    analysis: { ...sampleAnalysis(), complexity: "standard", delivery_level: "production", summary: "Ünïcode — ✓ 🚀" },
+  };
+  const decoded = decodeStateFromQuery(new URLSearchParams(encodeStateToQuery(state)));
+  assert.equal(decoded.project, state.project);
+  assert.equal(decoded.brief, state.brief);
+  assert.equal(decoded.analysis.summary, "Ünïcode — ✓ 🚀");
+});
+
+// ---- Shared guardrails ----
+
+test("halfWeek rounds to the nearest half week", () => {
+  assert.equal(halfWeek(13.6), 13.5);
+  assert.equal(halfWeek(20.4), 20.5);
+  assert.equal(halfWeek(16), 16);
+});
+
+test("DURATION_BOUNDS derives the documented guardrails from the tier ranges", () => {
+  // The prompt tells Gemini: never below 8.5, 13.5, or 20.5 weeks for a simple
+  // scope; never above 17.5, 30, or 50 weeks for a complex one.
+  assert.deepEqual(DURATION_BOUNDS, { mvp: [8.5, 17.5], production: [13.5, 30], scalable: [20.5, 50] });
+});
+
+test("DURATION_BOUNDS stays consistent with the tier ranges and complexity factors", () => {
+  for (const [tier, preset] of Object.entries(PRESETS)) {
+    const [low, high] = DURATION_BOUNDS[tier];
+    assert.equal(low, halfWeek(preset.soloRange[0] * COMPLEXITY_OPTIONS.simple.factor), `${tier} lower bound`);
+    assert.equal(high, halfWeek(preset.soloRange[1] * COMPLEXITY_OPTIONS.complex.factor), `${tier} upper bound`);
+  }
+});
+
+test("every preset range sits inside its own guardrails", () => {
+  for (const [tier, preset] of Object.entries(PRESETS)) {
+    assert.ok(preset.soloRange[0] >= DURATION_BOUNDS[tier][0], `${tier} low`);
+    assert.ok(preset.soloRange[1] <= DURATION_BOUNDS[tier][1], `${tier} high`);
+  }
+});
+
+test("every contingency option is named and every name maps to an option", () => {
+  assert.deepEqual([...BUFFER_OPTIONS].sort((a, b) => a - b), [10, 15, 20, 30]);
+  for (const option of BUFFER_OPTIONS) {
+    assert.equal(typeof Estimate.BUFFER_LABELS[option], "string", `missing label for ${option}`);
+  }
+  assert.equal(Object.keys(Estimate.BUFFER_LABELS).length, BUFFER_OPTIONS.length);
 });
