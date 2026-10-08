@@ -2,7 +2,18 @@
   "name": "project-delivery-estimator",
   "version": "1.0.0",
   "private": true,
+  "description": "AI-assisted delivery-level recommendation and Gantt chart generator for software projects.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iantolentino/project-delivery-estimator.git"
+  },
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "test": "node --test tests/"
+    "test": "node --test",
+    "test:browser": "node scripts/browser-check.js",
+    "test:browser:strict": "node scripts/browser-check.js --require-browser"
   }
 }

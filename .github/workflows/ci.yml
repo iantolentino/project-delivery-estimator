@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["20", "22", "24"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Run unit tests
+        run: npm test
+
+  syntax:
+    name: Syntax check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Check every JavaScript file parses
+        run: |
+          for file in $(git ls-files '*.js'); do
+            echo "node --check $file"
+            node --check "$file"
+          done
+
+  browser:
+    name: Browser check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # ubuntu-latest ships Chrome, which also provides the sandbox flags the
+      # harness passes. --require-browser turns a missing browser into a failure
+      # so this job cannot silently pass without checking anything.
+      - name: Verify the page, its CSP, and its stylesheet in a real browser
+        run: npm run test:browser:strict
