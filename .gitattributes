@@ -1,0 +1,14 @@
+# Normalize line endings: git stores LF in the index, so checkouts are LF on
+# every platform and CRLF never leaks into diffs.
+* text=auto eol=lf
+
+# Binary assets must never be normalized or merged as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
