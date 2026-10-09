@@ -12,6 +12,13 @@
 // Point 3 matters because a blocked stylesheet is invisible to a DOM assertion:
 // the markup would still be correct while the page rendered unstyled.
 //
+// The page reports itself by POSTing to /_report instead of being read through
+// `--dump-dom`. That flag never reached its dump condition on GitHub's runners
+// (it produced no output at all, with or without a virtual time budget), and
+// depending on a browser's own exit is fragile anyway. Reporting back also
+// distinguishes "the page never loaded" from "the browser never exited", which
+// `--dump-dom` cannot.
+//
 // Usage:  node scripts/browser-check.js [--screenshots] [--require-browser]
 // Skips with exit code 0 when no Chromium browser is found, unless
 // --require-browser is given (used in CI, where Chrome is preinstalled).
@@ -20,7 +27,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 
 const ROOT = path.resolve(__dirname, "..");
 const read = (file) => fs.readFileSync(path.join(ROOT, file), "utf8").replace(/^\uFEFF/, "");
@@ -30,6 +37,9 @@ const Estimate = require(path.join(ROOT, "lib/estimate.js"));
 const ARGS = new Set(process.argv.slice(2));
 const TAKE_SCREENSHOTS = ARGS.has("--screenshots");
 const REQUIRE_BROWSER = ARGS.has("--require-browser");
+
+const REPORT_WAIT_MS = 40_000;
+const REPORT_GRACE_MS = 1_500;
 
 const IN_ACTIONS = process.env.GITHUB_ACTIONS === "true";
 
@@ -41,7 +51,7 @@ function annotate(message) {
   console.log(`::error::${escaped}`);
 }
 
-// A browser's stderr tail is often the only clue when it refuses to start.
+// A browser's stderr tail is often the only clue when it misbehaves.
 function stderrTail(text, lines = 6) {
   return String(text || "")
     .split(/\r?\n/)
@@ -60,31 +70,56 @@ const CONTENT_TYPES = {
   ".json": "application/json; charset=utf-8",
 };
 
-// Injected as the first script in <head>. It has to run before the stylesheet is
-// fetched so it can observe a violation caused by the stylesheet itself. It
-// reports through the DOM, which `--dump-dom` then exposes.
+// Injected as the first script in <head>, so it observes everything after it,
+// including a violation caused by the stylesheet itself. It reports on each
+// milestone separately: if only DOMContentLoaded arrives, a subresource hung and
+// the resource list says which.
 const PROBE = `
 (function () {
   var violations = [];
   var errors = [];
+  var sent = {};
+
   window.addEventListener("securitypolicyviolation", function (event) {
     violations.push(event.violatedDirective + " blocked " + (event.blockedURI || "inline"));
   });
   window.addEventListener("error", function (event) {
     errors.push(event.message || String(event.error));
   });
-  window.addEventListener("load", function () {
-    var out = document.createElement("div");
-    out.id = "csp-probe";
-    out.setAttribute("data-violations", JSON.stringify(violations));
-    out.setAttribute("data-errors", JSON.stringify(errors));
+
+  function send(source) {
+    if (sent[source]) return;
+    sent[source] = true;
     var axis = document.querySelector(".axis");
-    out.setAttribute("data-axis-display", axis ? getComputedStyle(axis).display : "missing");
-    out.setAttribute("data-axis-columns", axis ? getComputedStyle(axis).gridTemplateColumns : "missing");
-    out.setAttribute("data-sheet-count", String(document.styleSheets.length));
-    out.textContent = violations.length || errors.length ? "PROBE_FAIL" : "PROBE_OK";
-    document.body.appendChild(out);
-  });
+    var payload = {
+      source: source,
+      readyState: document.readyState,
+      violations: violations,
+      errors: errors,
+      axisDisplay: axis ? getComputedStyle(axis).display : "missing",
+      axisColumns: axis ? getComputedStyle(axis).gridTemplateColumns : "missing",
+      sheetCount: document.styleSheets.length,
+      resources: performance.getEntriesByType("resource").map(function (entry) {
+        return entry.name + " (" + Math.round(entry.duration) + "ms)";
+      }),
+      html: document.documentElement ? document.documentElement.outerHTML : ""
+    };
+    var body = JSON.stringify(payload);
+    try {
+      if (navigator.sendBeacon && navigator.sendBeacon("/_report", body)) return;
+    } catch (error) {}
+    try { fetch("/_report", { method: "POST", body: body, keepalive: true }); } catch (error) {}
+  }
+
+  // app.js is deferred, so it has already run by DOMContentLoaded: the chart is
+  // rendered and the stylesheet has been applied.
+  if (document.readyState === "loading") {
+    window.addEventListener("DOMContentLoaded", function () { send("DOMContentLoaded"); });
+  } else {
+    send("already-" + document.readyState);
+  }
+  window.addEventListener("load", function () { send("load"); });
+  setTimeout(function () { send("timer"); }, 3000);
 })();
 `;
 
@@ -121,182 +156,10 @@ function findBrowser() {
   return null;
 }
 
-function startServer() {
-  const headers = JSON.parse(read("vercel.json")).headers.flatMap((entry) => entry.headers);
-  const indexHtml = read("index.html");
-
-  // Insert the probe before the stylesheet link so it observes everything after it.
-  const marker = '<link rel="stylesheet" href="styles.css">';
-  if (!indexHtml.includes(marker)) throw new Error("index.html no longer links styles.css");
-  const probedHtml = indexHtml.replace(marker, `<script src="/_probe.js"></script>\n  ${marker}`);
-
-  const server = http.createServer((request, response) => {
-    const url = new URL(request.url, "http://127.0.0.1");
-    const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
-
-    for (const header of headers) response.setHeader(header.key, header.value);
-    response.setHeader("Cache-Control", "no-store");
-
-    if (pathname === "/_probe.js") {
-      response.writeHead(200, { "Content-Type": CONTENT_TYPES[".js"] });
-      response.end(PROBE);
-      return;
-    }
-
-    if (pathname === "/index.html") {
-      response.writeHead(200, { "Content-Type": CONTENT_TYPES[".html"] });
-      response.end(probedHtml);
-      return;
-    }
-
-    const full = path.resolve(ROOT, `.${pathname}`);
-    if (!full.startsWith(ROOT) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
-      response.writeHead(404, { "Content-Type": "text/plain" });
-      response.end("not found");
-      return;
-    }
-    response.writeHead(200, { "Content-Type": CONTENT_TYPES[path.extname(full)] || "application/octet-stream" });
-    fs.createReadStream(full).pipe(response);
-  });
-
-  return new Promise((resolve) => {
-    server.listen(0, "127.0.0.1", () => resolve({ server, port: server.address().port }));
-  });
-}
-
-// Output is redirected to files rather than captured through pipes. A browser
-// keeps helper processes alive that can inherit a stdout pipe, and a piped
-// spawnSync then blocks waiting for a handle that never closes.
-let scratchDir = os.tmpdir();
-let runCounter = 0;
-
-function runBrowser(browser, args, timeoutMs = 45_000) {
-  runCounter += 1;
-  const outFile = path.join(scratchDir, `run-${runCounter}-stdout.txt`);
-  const errFile = path.join(scratchDir, `run-${runCounter}-stderr.txt`);
-  const outFd = fs.openSync(outFile, "w");
-  const errFd = fs.openSync(errFile, "w");
-
-  let result;
-  try {
-    result = spawnSync(browser, args, {
-      stdio: ["ignore", outFd, errFd],
-      timeout: timeoutMs,
-      killSignal: "SIGKILL",
-    });
-  } finally {
-    fs.closeSync(outFd);
-    fs.closeSync(errFd);
-  }
-
-  if (result.error && result.error.code !== "ETIMEDOUT") throw result.error;
-
-  // A timeout is reported rather than thrown: on a starved machine a browser can
-  // fail to start at all, and that is a reason to skip instead of a page defect.
-  return {
-    timedOut: Boolean(result.error),
-    status: result.status,
-    timeoutMs,
-    stdout: fs.readFileSync(outFile, "utf8"),
-    stderr: fs.readFileSync(errFile, "utf8"),
-  };
-}
-
-// `chrome --version` is the cheapest possible browser launch. If that does not
-// come back, nothing else will, so the check skips with a real diagnosis instead
-// of burning a timeout on every page state.
-function healthCheck(browser, baseArgs = []) {
-  const result = runBrowser(browser, [...baseArgs, "--version"], 30_000);
-  const stderr = stderrTail(result.stderr);
-  if (result.timedOut) {
-    return {
-      ok: false,
-      reason: `the browser did not report its version within ${result.timeoutMs / 1000}s, so it cannot start${stderr ? ` (stderr: ${stderr})` : ""}`,
-    };
-  }
-  if (result.status !== 0) {
-    return { ok: false, reason: `"--version" exited with code ${result.status}${stderr ? ` (stderr: ${stderr})` : ""}` };
-  }
-  const version = result.stdout.trim() || result.stderr.trim();
-  if (!version) return { ok: false, reason: '"--version" produced no output' };
-  return { ok: true, version };
-}
-
-// A complete serialised document, as `--dump-dom` produces.
-function hasDocument(text) {
-  return typeof text === "string" && /<\/html>\s*$/i.test(text.trim());
-}
-
-// `--dump-dom` waits for the page to settle, and headless Chrome on Linux can
-// stall before it reaches its exit condition. An explicit virtual time budget is
-// tried first and a plain dump second; whichever worked, and what the other did,
-// is reported.
-function dumpDom(browser, baseArgs, url) {
-  const attempts = [
-    { label: "with --virtual-time-budget", args: [...baseArgs, "--virtual-time-budget=4000", "--dump-dom", url] },
-    { label: "plain --dump-dom", args: [...baseArgs, "--dump-dom", url] },
-  ];
-  const tried = [];
-  let result = null;
-  for (const attempt of attempts) {
-    result = runBrowser(browser, attempt.args, 45_000);
-    tried.push(`${attempt.label} -> ${result.timedOut ? "timed out" : `exit ${result.status}`}`);
-    if (!result.timedOut && result.status === 0) return { ok: true, result, note: attempt.label, tried };
-
-    // The document is written before the browser tries to exit, and stdout is a
-    // file rather than a pipe, so an attempt that hangs on the way out still
-    // leaves a complete dump behind. Recover that instead of failing the check.
-    if (hasDocument(result.stdout)) {
-      const fate = result.timedOut ? "a timeout" : `exit ${result.status}`;
-      return { ok: true, result, note: `recovered after ${fate} (${attempt.label})`, tried };
-    }
-  }
-  return { ok: false, result, tried };
-}
-
-const failures = [];
-const skips = [];
-function check(label, condition, detail) {
-  if (condition) {
-    console.log(`  ok    ${label}`);
-  } else {
-    console.log(`  FAIL  ${label}${detail ? ` — ${detail}` : ""}`);
-    failures.push(label);
-    annotate(`${label}${detail ? ` — ${detail}` : ""}`);
-  }
-}
-
-function attribute(dump, name) {
-  const match = dump.match(new RegExp(`id="csp-probe"[^>]*data-${name}="([^"]*)"`, "i"));
-  if (match) return match[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&");
-  // Attribute order is not guaranteed; fall back to a looser search.
-  const loose = dump.match(new RegExp(`data-${name}="([^"]*)"`, "i"));
-  return loose ? loose[1].replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&") : null;
-}
-
-function textOf(dump, id) {
-  const match = dump.match(new RegExp(`id="${id}"[^>]*>([^<]*)<`));
-  return match ? match[1].trim() : null;
-}
-
-function countClass(dump, className) {
-  return (dump.match(new RegExp(`class="${className}"`, "g")) || []).length;
-}
-
-function titleOf(dump) {
-  const match = dump.match(/<title>([^<]*)<\/title>/);
-  return match ? match[1] : null;
-}
-
-function hasHidden(dump, id) {
-  return new RegExp(`id="${id}"[^>]*\\shidden`).test(dump);
-}
-
 // The flag set Puppeteer and Playwright use for headless CI, plus the container
-// flags. Without it, headless Chrome on Linux keeps background services alive --
-// GCM registration, the optimization guide's model loader, keychain and dbus
-// lookups -- and `--dump-dom` never reaches its exit condition. The GCM and
-// "TensorFlow Lite XNNPACK delegate" lines in the job's stderr were that.
+// flags. Without it, headless Chrome keeps background services alive -- GCM
+// registration, the optimization guide's model loader, keychain and dbus
+// lookups -- which is what the job's stderr showed before these were added.
 function browserArgs(profile) {
   return [
     "--headless=new",
@@ -332,6 +195,218 @@ function browserArgs(profile) {
   ];
 }
 
+// Set while a page load is waiting for its report.
+let reportSink = null;
+
+function startServer() {
+  const headers = JSON.parse(read("vercel.json")).headers.flatMap((entry) => entry.headers);
+  const indexHtml = read("index.html");
+
+  // Insert the probe before the stylesheet link so it observes everything after it.
+  const marker = '<link rel="stylesheet" href="styles.css">';
+  if (!indexHtml.includes(marker)) throw new Error("index.html no longer links styles.css");
+  const probedHtml = indexHtml.replace(marker, `<script src="/_probe.js"></script>\n  ${marker}`);
+
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1");
+    // "/" is the page under test, so it must resolve to the probed index.html.
+    const pathname = url.pathname === "/" ? "/index.html" : url.pathname;
+
+    for (const header of headers) response.setHeader(header.key, header.value);
+    response.setHeader("Cache-Control", "no-store");
+
+    if (request.method === "POST" && pathname === "/_report") {
+      const chunks = [];
+      request.on("data", (chunk) => chunks.push(chunk));
+      request.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        if (reportSink) reportSink(body);
+        response.writeHead(204);
+        response.end();
+      });
+      return;
+    }
+
+    if (pathname === "/_probe.js") {
+      response.writeHead(200, { "Content-Type": CONTENT_TYPES[".js"] });
+      response.end(PROBE);
+      return;
+    }
+
+    if (pathname === "/index.html") {
+      response.writeHead(200, { "Content-Type": CONTENT_TYPES[".html"] });
+      response.end(probedHtml);
+      return;
+    }
+
+    const full = path.resolve(ROOT, `.${pathname}`);
+    if (!full.startsWith(ROOT) || !fs.existsSync(full) || fs.statSync(full).isDirectory()) {
+      response.writeHead(404, { "Content-Type": "text/plain" });
+      response.end("not found");
+      return;
+    }
+    response.writeHead(200, { "Content-Type": CONTENT_TYPES[path.extname(full)] || "application/octet-stream" });
+    fs.createReadStream(full).pipe(response);
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve({ server, port: server.address().port }));
+  });
+}
+
+// Output is redirected to files rather than captured through pipes. A browser
+// keeps helper processes alive that can inherit a stdout pipe, and a piped
+// spawnSync then blocks waiting for a handle that never closes.
+let scratchDir = os.tmpdir();
+let runCounter = 0;
+
+function outputFiles(label) {
+  runCounter += 1;
+  return {
+    out: path.join(scratchDir, `${label}-${runCounter}-stdout.txt`),
+    err: path.join(scratchDir, `${label}-${runCounter}-stderr.txt`),
+  };
+}
+
+function runBrowser(browser, args, timeoutMs = 45_000) {
+  const files = outputFiles("run");
+  const outFd = fs.openSync(files.out, "w");
+  const errFd = fs.openSync(files.err, "w");
+
+  let result;
+  try {
+    result = spawnSync(browser, args, { stdio: ["ignore", outFd, errFd], timeout: timeoutMs, killSignal: "SIGKILL" });
+  } finally {
+    fs.closeSync(outFd);
+    fs.closeSync(errFd);
+  }
+
+  if (result.error && result.error.code !== "ETIMEDOUT") throw result.error;
+
+  return {
+    timedOut: Boolean(result.error),
+    status: result.status,
+    timeoutMs,
+    stdout: fs.readFileSync(files.out, "utf8"),
+    stderr: fs.readFileSync(files.err, "utf8"),
+  };
+}
+
+// Loads a URL and waits for the page to POST its report. The browser is killed as
+// soon as the report arrives, so its own exit behaviour is irrelevant.
+function loadPage(browser, baseArgs, url) {
+  const files = outputFiles("load");
+  const outFd = fs.openSync(files.out, "w");
+  const errFd = fs.openSync(files.err, "w");
+  const child = spawn(browser, [...baseArgs, url], { stdio: ["ignore", outFd, errFd] });
+
+  const reports = [];
+  return new Promise((resolve) => {
+    let settled = false;
+    let graceTimer = null;
+
+    const finish = (timedOut, spawnError) => {
+      if (settled) return;
+      settled = true;
+      reportSink = null;
+      if (graceTimer) clearTimeout(graceTimer);
+      clearTimeout(hardTimer);
+      try {
+        child.kill("SIGKILL");
+      } catch (error) {
+        /* already gone */
+      }
+      fs.closeSync(outFd);
+      fs.closeSync(errFd);
+      resolve({
+        timedOut,
+        spawnError: spawnError || null,
+        reports,
+        best: pickReport(reports),
+        stdout: fs.readFileSync(files.out, "utf8"),
+        stderr: fs.readFileSync(files.err, "utf8"),
+      });
+    };
+
+    const hardTimer = setTimeout(() => finish(true), REPORT_WAIT_MS);
+    child.on("error", (error) => finish(false, error.message));
+
+    reportSink = (body) => {
+      try {
+        reports.push(JSON.parse(body));
+      } catch (error) {
+        reports.push({ source: "unparseable", parseError: body.slice(0, 200) });
+      }
+      clearTimeout(hardTimer);
+      // A later, more complete report may still be coming; take it if it does.
+      if (!graceTimer) graceTimer = setTimeout(() => finish(false), REPORT_GRACE_MS);
+    };
+  });
+}
+
+// Prefer the report taken latest in the page's life.
+function pickReport(reports) {
+  const rank = (report) => {
+    const source = String(report.source || "");
+    if (source === "load") return 5;
+    if (source === "timer") return 4;
+    if (source === "DOMContentLoaded") return 3;
+    if (source.startsWith("already-")) return 2;
+    return 1;
+  };
+  return reports.slice().sort((a, b) => rank(b) - rank(a))[0] || null;
+}
+
+// `chrome --version` is the cheapest possible browser launch. If that does not
+// come back, nothing else will, so the check skips with a real diagnosis instead
+// of burning a timeout on every page state.
+function healthCheck(browser, baseArgs = []) {
+  const result = runBrowser(browser, [...baseArgs, "--version"], 30_000);
+  const stderr = stderrTail(result.stderr);
+  if (result.timedOut) {
+    return {
+      ok: false,
+      reason: `the browser did not report its version within ${result.timeoutMs / 1000}s, so it cannot start${stderr ? ` (stderr: ${stderr})` : ""}`,
+    };
+  }
+  if (result.status !== 0) {
+    return { ok: false, reason: `"--version" exited with code ${result.status}${stderr ? ` (stderr: ${stderr})` : ""}` };
+  }
+  const version = result.stdout.trim() || result.stderr.trim();
+  if (!version) return { ok: false, reason: '"--version" produced no output' };
+  return { ok: true, version };
+}
+
+const failures = [];
+const skips = [];
+function check(label, condition, detail) {
+  if (condition) {
+    console.log(`  ok    ${label}`);
+  } else {
+    console.log(`  FAIL  ${label}${detail ? ` — ${detail}` : ""}`);
+    failures.push(label);
+    annotate(`${label}${detail ? ` — ${detail}` : ""}`);
+  }
+}
+
+function titleOf(html) {
+  const match = String(html).match(/<title>([^<]*)<\/title>/);
+  return match ? match[1] : null;
+}
+
+function textOf(html, id) {
+  const match = String(html).match(new RegExp(`id="${id}"[^>]*>([^<]*)<`));
+  return match ? match[1].trim() : null;
+}
+
+function countClass(html, className) {
+  return (String(html).match(new RegExp(`class="${className}"`, "g")) || []).length;
+}
+
+function hasHidden(html, id) {
+  return new RegExp(`id="${id}"[^>]*\\shidden`).test(String(html));
+}
+
 async function main() {
   const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-check-"));
   scratchDir = workdir;
@@ -343,8 +418,7 @@ async function main() {
 
   const browser = findBrowser();
   if (!browser) {
-    const looked = browserCandidates().join(", ");
-    const reason = `no Chromium browser found. Looked for: ${looked}, then google-chrome/chromium on PATH.`;
+    const reason = `no Chromium browser found. Looked for: ${browserCandidates().join(", ")}, then google-chrome/chromium on PATH.`;
     annotate(reason);
     if (REQUIRE_BROWSER) {
       console.error(`FAILED: ${reason}`);
@@ -394,60 +468,67 @@ async function main() {
   try {
     for (const testCase of cases) {
       console.log(`\n${testCase.label}: ${testCase.url.slice(0, 80)}${testCase.url.length > 80 ? "…" : ""}`);
-      const outcome = dumpDom(browser, commonArgs, testCase.url);
-      if (!outcome.ok) {
-        const why = outcome.result.timedOut ? "never exited" : `exited with code ${outcome.result.status}`;
-        const err = stderrTail(outcome.result.stderr);
-        const detail = `the browser ${why} (${outcome.tried.join("; ")})${err ? ` (stderr: ${err})` : ""}`;
+      const outcome = await loadPage(browser, commonArgs, testCase.url);
+
+      if (!outcome.best) {
+        const err = stderrTail(outcome.stderr);
+        const why = outcome.spawnError
+          ? `the browser could not be started (${outcome.spawnError})`
+          : `the page never reported back within ${REPORT_WAIT_MS / 1000}s`;
+        const detail = `${why}${err ? ` (stderr: ${err})` : ""}`;
         if (REQUIRE_BROWSER) {
-          check(`${testCase.label}: browser produced a DOM dump`, false, detail);
+          check(`${testCase.label}: the page reported back`, false, detail);
         } else {
           console.log(`  SKIP  ${detail}`);
           skips.push(`${testCase.label}: ${detail}`);
         }
         continue;
       }
-      if (outcome.note !== "with --virtual-time-budget") {
-        console.log(`  note  dumped ${outcome.note} (${outcome.tried.join("; ")})`);
+
+      const report = outcome.best;
+      const sources = outcome.reports.map((entry) => entry.source).join(", ");
+      console.log(`  info  reported on ${report.source} (readyState ${report.readyState}); reports: ${sources}`);
+
+      if (!outcome.reports.some((entry) => entry.source === "load")) {
+        const note = `the load event never fired; resources: ${(report.resources || []).join(", ") || "none recorded"}`;
+        console.log(`  info  ${note}`);
+        annotate(`${testCase.label}: ${note}`);
       }
-      const dump = outcome.result.stdout;
-      const stderr = outcome.result.stderr;
 
-      check(`title is "${testCase.title}"`, titleOf(dump) === testCase.title, `got ${JSON.stringify(titleOf(dump))}`);
-
-      const probeText = dump.includes("PROBE_FAIL") ? "PROBE_FAIL" : dump.includes("PROBE_OK") ? "PROBE_OK" : "missing";
-      check("no CSP violation or page error", probeText === "PROBE_OK", probeText);
-      const violations = attribute(dump, "violations");
-      const errors = attribute(dump, "errors");
-      check("securitypolicyviolation list is empty", violations === "[]", violations);
-      check("no uncaught page errors", errors === "[]", errors);
+      const html = report.html || "";
+      check(`title is "${testCase.title}"`, titleOf(html) === testCase.title, `got ${JSON.stringify(titleOf(html))}`);
+      check("no CSP violation", (report.violations || []).length === 0, (report.violations || []).join(" | "));
+      check("no uncaught page errors", (report.errors || []).length === 0, (report.errors || []).join(" | "));
 
       // The strongest proof that style-src 'self' did not block styles.css.
-      check("external stylesheet applied (.axis is display:grid)", attribute(dump, "axis-display") === "grid", attribute(dump, "axis-display"));
-      check("grid columns resolved from styles.css", (attribute(dump, "axis-columns") || "none") !== "none", attribute(dump, "axis-columns"));
-      check("at least one stylesheet loaded", Number(attribute(dump, "sheet-count")) >= 1, attribute(dump, "sheet-count"));
+      check("external stylesheet applied (.axis is display:grid)", report.axisDisplay === "grid", report.axisDisplay);
+      check("grid columns resolved from styles.css", (report.axisColumns || "none") !== "none", report.axisColumns);
+      check("at least one stylesheet loaded", Number(report.sheetCount) >= 1, String(report.sheetCount));
 
-      const rows = countClass(dump, "task-row");
+      const rows = countClass(html, "task-row");
       check(`renders ${testCase.rows} Gantt rows`, rows === testCase.rows, `found ${rows}`);
-      check("renders the chart header", countClass(dump, "chart-head") === 1);
+      check("renders the chart header", countClass(html, "chart-head") === 1);
 
-      const outputHidden = hasHidden(dump, "estimateOutput");
-      check(testCase.outputHidden ? "estimate output stays hidden" : "estimate output is revealed", outputHidden === testCase.outputHidden);
+      const outputHidden = hasHidden(html, "estimateOutput");
+      check(
+        testCase.outputHidden ? "estimate output stays hidden" : "estimate output is revealed",
+        outputHidden === testCase.outputHidden,
+      );
 
       if (!testCase.outputHidden) {
-        check("difficulty tile is populated", textOf(dump, "aiDifficulty") === "complex", textOf(dump, "aiDifficulty"));
-        check("duration tile is populated", textOf(dump, "durationValue") === "6–10 months", textOf(dump, "durationValue"));
+        check("difficulty tile is populated", textOf(html, "aiDifficulty") === "complex", textOf(html, "aiDifficulty"));
+        check("duration tile is populated", textOf(html, "durationValue") === "6–10 months", textOf(html, "durationValue"));
       } else {
-        check("duration tile is populated", textOf(dump, "durationValue") === "4–6 months", textOf(dump, "durationValue"));
+        check("duration tile is populated", textOf(html, "durationValue") === "4–6 months", textOf(html, "durationValue"));
       }
 
-      const refused = stderr.split(/\r?\n/).filter((line) => /Refused to|Content Security Policy/i.test(line));
+      const refused = outcome.stderr.split(/\r?\n/).filter((line) => /Refused to|Content Security Policy/i.test(line));
       check("browser console reports no CSP refusal", refused.length === 0, refused.slice(0, 3).join(" | "));
 
       if (TAKE_SCREENSHOTS) {
         for (const [name, size] of [["desktop", "1500,2400"], ["mobile", "390,1800"]]) {
           const file = path.join(workdir, `${testCase.label.replace(/\s+/g, "-")}-${name}.png`);
-          const shot = runBrowser(browser, [...commonArgs, "--virtual-time-budget=4000", `--window-size=${size}`, `--screenshot=${file}`, testCase.url]);
+          const shot = runBrowser(browser, [...commonArgs, `--virtual-time-budget=4000`, `--window-size=${size}`, `--screenshot=${file}`, testCase.url]);
           if (fs.existsSync(file)) console.log(`  shot  ${file}`);
           else console.log(`  shot  ${name} failed: ${shot.timedOut ? "timed out" : `exit ${shot.status}`}`);
         }
@@ -466,7 +547,7 @@ async function main() {
     process.exit(1);
   }
   if (skips.length) {
-    console.log(`INCOMPLETE: ${skips.length} page state(s) skipped because the browser never produced a dump.`);
+    console.log(`INCOMPLETE: ${skips.length} page state(s) produced no report.`);
     for (const skip of skips) console.log(`  - ${skip}`);
     console.log("Pass --require-browser to turn this into a failure.");
     return;
@@ -474,16 +555,19 @@ async function main() {
   console.log(`PASSED: browser check on ${cases.length} page states.`);
 }
 
-// Exported so the dump parsing and assertions can be tested without a browser.
+// Exported so the reporting logic can be tested without a browser. `loadPage`
+// takes the browser command as an argument, so a test can pass Node itself and
+// still exercise the whole serve-report-assert path.
 module.exports = {
-  attribute,
   browserArgs,
   browserCandidates,
   countClass,
   findBrowser,
-  hasDocument,
   hasHidden,
   healthCheck,
+  loadPage,
+  pickReport,
+  startServer,
   textOf,
   titleOf,
 };

@@ -1,8 +1,8 @@
 "use strict";
 
-// Tests the browser harness's dump parsing. Running the browser itself is
-// environment dependent, so these cover the logic that decides pass or fail: if
-// the parsing were wrong, the harness would report success on a broken page.
+// Tests the browser harness's parsing and report-selection logic. Running a
+// browser is environment dependent, so these cover the code that decides pass or
+// fail: if it were wrong, the harness would report success on a broken page.
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -10,11 +10,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const HARNESS = path.join(__dirname, "..", "scripts", "browser-check.js");
-const { attribute, browserArgs, countClass, hasDocument, hasHidden, textOf, titleOf, findBrowser } = require(HARNESS);
+const { browserArgs, countClass, findBrowser, hasHidden, loadPage, pickReport, startServer, textOf, titleOf } = require(HARNESS);
 
 // Mirrors how Chrome serialises the real page: custom properties written through
-// the CSSOM show up in the dump, and the probe reports through data attributes.
-const DUMP = [
+// the CSSOM appear in the markup the page reports back.
+const REPORT_HTML = [
   "<!DOCTYPE html><html lang=\"en\"><head>",
   "<title>Branch Inventory System — Delivery Timeline</title>",
   '<link rel="stylesheet" href="styles.css"></head><body>',
@@ -28,59 +28,58 @@ const DUMP = [
   '<span class="bar critical" style="--start: 0%; --span: 12.5%;"></span></div></div>',
   '<div class="task-row"><div class="task-info"></div></div>',
   "</div>",
-  '<div id="csp-probe" data-violations="[]" data-errors="[]" data-axis-display="grid"',
-  ' data-axis-columns="78.6px 78.6px" data-sheet-count="1">PROBE_OK</div>',
   "</body></html>",
 ].join("\n");
 
 test("countClass counts exact class attributes", () => {
-  assert.equal(countClass(DUMP, "task-row"), 2);
-  assert.equal(countClass(DUMP, "chart-head"), 1);
-  assert.equal(countClass(DUMP, "chart"), 1);
-  assert.equal(countClass(DUMP, "missing"), 0);
+  assert.equal(countClass(REPORT_HTML, "task-row"), 2);
+  assert.equal(countClass(REPORT_HTML, "chart-head"), 1);
+  assert.equal(countClass(REPORT_HTML, "chart"), 1);
+  assert.equal(countClass(REPORT_HTML, "missing"), 0);
 
   // A bar carrying extra classes must not be counted as a bare "bar": the row
   // count would silently drift if this matched substrings.
-  assert.equal(countClass(DUMP, "bar"), 0);
-  assert.equal(countClass(DUMP, "bar critical"), 1);
+  assert.equal(countClass(REPORT_HTML, "bar"), 0);
+  assert.equal(countClass(REPORT_HTML, "bar critical"), 1);
 });
 
 test("titleOf reads the document title", () => {
-  assert.equal(titleOf(DUMP), "Branch Inventory System — Delivery Timeline");
+  assert.equal(titleOf(REPORT_HTML), "Branch Inventory System — Delivery Timeline");
   assert.equal(titleOf("<html><head></head></html>"), null);
 });
 
 test("textOf reads an element's text and tolerates attributes", () => {
-  assert.equal(textOf(DUMP, "durationValue"), "6–10 months");
-  assert.equal(textOf(DUMP, "aiDifficulty"), "complex");
-  assert.equal(textOf(DUMP, "missing"), null);
+  assert.equal(textOf(REPORT_HTML, "durationValue"), "6–10 months");
+  assert.equal(textOf(REPORT_HTML, "aiDifficulty"), "complex");
+  assert.equal(textOf(REPORT_HTML, "missing"), null);
 });
 
 test("hasHidden distinguishes the hidden attribute from a similar one", () => {
-  assert.equal(hasHidden(DUMP, "estimateOutput"), false);
+  assert.equal(hasHidden(REPORT_HTML, "estimateOutput"), false);
   assert.equal(hasHidden('<div id="estimateOutput" hidden="">x</div>', "estimateOutput"), true);
   assert.equal(hasHidden('<div id="estimateOutput" hidden>x</div>', "estimateOutput"), true);
   assert.equal(hasHidden('<div id="estimateOutput" data-hidden="1">x</div>', "estimateOutput"), false);
   assert.equal(hasHidden('<div id="estimateOutput" aria-hidden="true">x</div>', "estimateOutput"), false);
 });
 
-test("attribute reads the probe report", () => {
-  assert.equal(attribute(DUMP, "violations"), "[]");
-  assert.equal(attribute(DUMP, "errors"), "[]");
-  assert.equal(attribute(DUMP, "axis-display"), "grid");
-  assert.equal(attribute(DUMP, "axis-columns"), "78.6px 78.6px");
-  assert.equal(attribute(DUMP, "sheet-count"), "1");
-  assert.equal(attribute(DUMP, "missing"), null);
-});
+test("pickReport prefers the report taken latest in the page's life", () => {
+  const domReady = { source: "DOMContentLoaded" };
+  const loaded = { source: "load" };
+  const timer = { source: "timer" };
+  const already = { source: "already-complete" };
 
-test("attribute decodes the HTML entities Chrome escapes", () => {
-  const dump = '<div id="csp-probe" data-errors="[&quot;boom&quot;,&amp;more]"></div>';
-  assert.equal(attribute(dump, "errors"), '["boom",&more]');
-});
+  assert.equal(pickReport([domReady]), domReady);
+  assert.equal(pickReport([domReady, loaded]), loaded);
+  assert.equal(pickReport([loaded, domReady]), loaded);
+  assert.equal(pickReport([timer, domReady, loaded]), loaded);
+  assert.equal(pickReport([domReady, timer]), timer);
+  assert.equal(pickReport([already, domReady]), domReady);
+  assert.equal(pickReport([]), null);
 
-test("attribute still works when the probe id is not the first attribute", () => {
-  const dump = '<div data-sheet-count="2" id="csp-probe"></div>';
-  assert.equal(attribute(dump, "sheet-count"), "2");
+  // An unparseable report is still a report: it must not be dropped, or the
+  // failure would look like the page never loaded.
+  const unparseable = { source: "unparseable", parseError: "{" };
+  assert.equal(pickReport([unparseable]), unparseable);
 });
 
 test("the harness marker it injects the probe before still exists in index.html", () => {
@@ -98,16 +97,7 @@ test("findBrowser resolves without throwing", () => {
   if (typeof browser === "string") assert.ok(fs.existsSync(browser), `${browser} should exist`);
 });
 
-test("hasDocument accepts a complete dump and rejects a truncated one", () => {
-  assert.equal(hasDocument("<!DOCTYPE html><html><body>x</body></html>"), true);
-  assert.equal(hasDocument("<!DOCTYPE html><html><body>x</body></html>\n"), true);
-  assert.equal(hasDocument("<!DOCTYPE html><html><body>x"), false);
-  assert.equal(hasDocument(""), false);
-  assert.equal(hasDocument(null), false);
-  assert.equal(hasDocument("not a document"), false);
-});
-
-test("the browser args switch off the services that stop --dump-dom exiting", () => {
+test("the browser args switch off the background services that stall a headless run", () => {
   const args = browserArgs("/tmp/profile");
   for (const flag of [
     "--headless=new",
@@ -125,4 +115,63 @@ test("the browser args switch off the services that stop --dump-dom exiting", ()
     args.some((arg) => arg.startsWith("--disable-features=") && arg.includes("OptimizationGuideModelDownloading")),
     "the optimization guide downloads a model, which keeps the browser busy",
   );
+});
+
+test("the server injects the probe before the stylesheet and sends the deployed CSP", async () => {
+  const { server, port } = await startServer();
+  try {
+    const origin = `http://127.0.0.1:${port}`;
+    const response = await fetch(`${origin}/`);
+    const html = await response.text();
+    const marker = '<link rel="stylesheet" href="styles.css">';
+
+    assert.ok(html.includes("/_probe.js"), "the probe script must be injected");
+    assert.ok(html.includes(marker), "the stylesheet link must survive injection");
+    assert.ok(html.indexOf("/_probe.js") < html.indexOf(marker), "the probe must be in place before the stylesheet");
+
+    const vercel = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "vercel.json"), "utf8"));
+    const csp = vercel.headers.flatMap((entry) => entry.headers).find((header) => header.key === "Content-Security-Policy");
+    assert.equal(response.headers.get("content-security-policy"), csp.value, "the harness must serve the deployed CSP");
+
+    const probe = await fetch(`${origin}/_probe.js`).then((r) => r.text());
+    assert.ok(probe.includes("/_report"), "the probe must report back to the harness");
+    assert.ok(probe.includes("securitypolicyviolation"), "the probe must watch for CSP violations");
+  } finally {
+    server.close();
+  }
+});
+
+test("loadPage delivers a page's report to the harness", async () => {
+  const { server, port } = await startServer();
+  try {
+    // Node stands in for the browser: it fetches the page and POSTs a report
+    // exactly as the injected probe does. This exercises the whole path that
+    // decides pass or fail, which a real browser run cannot do in every
+    // environment.
+    const script = [
+      "const url = process.argv[1];",
+      "fetch(url)",
+      "  .then((response) => response.text())",
+      "  .then((html) => fetch(new URL('/_report', url), {",
+      "    method: 'POST',",
+      "    body: JSON.stringify({ source: 'load', readyState: 'complete', violations: [], errors: [],",
+      "      axisDisplay: 'grid', axisColumns: '78.6px', sheetCount: 1, resources: [url], html }),",
+      "  }))",
+      "  .catch((error) => { console.error(error); process.exit(1); });",
+    ].join("\n");
+
+    const outcome = await loadPage(process.execPath, ["-e", script], `http://127.0.0.1:${port}/`);
+
+    assert.ok(outcome.best, `a report should have arrived (stderr: ${outcome.stderr})`);
+    assert.equal(outcome.best.source, "load");
+    assert.equal(outcome.best.axisDisplay, "grid");
+    assert.equal(outcome.best.axisColumns, "78.6px");
+    assert.equal(outcome.reports.length, 1, "one post must produce exactly one report");
+    // The static title, since this stand-in fetches the markup without running
+    // app.js, which is what retitles the page to include the project name.
+    assert.equal(titleOf(outcome.best.html), "System Delivery Timeline");
+    assert.ok(outcome.best.html.includes('id="chart"'), "the report must carry the real page");
+  } finally {
+    server.close();
+  }
 });
