@@ -222,9 +222,15 @@ function healthCheck(browser, baseArgs = []) {
   return { ok: true, version };
 }
 
-// `--dump-dom` waits for the page to settle, and a machine under memory pressure
-// can stall there indefinitely. An explicit virtual time budget is tried first
-// and a plain dump second; whichever worked, and what the other did, is reported.
+// A complete serialised document, as `--dump-dom` produces.
+function hasDocument(text) {
+  return typeof text === "string" && /<\/html>\s*$/i.test(text.trim());
+}
+
+// `--dump-dom` waits for the page to settle, and headless Chrome on Linux can
+// stall before it reaches its exit condition. An explicit virtual time budget is
+// tried first and a plain dump second; whichever worked, and what the other did,
+// is reported.
 function dumpDom(browser, baseArgs, url) {
   const attempts = [
     { label: "with --virtual-time-budget", args: [...baseArgs, "--virtual-time-budget=4000", "--dump-dom", url] },
@@ -236,6 +242,14 @@ function dumpDom(browser, baseArgs, url) {
     result = runBrowser(browser, attempt.args, 45_000);
     tried.push(`${attempt.label} -> ${result.timedOut ? "timed out" : `exit ${result.status}`}`);
     if (!result.timedOut && result.status === 0) return { ok: true, result, note: attempt.label, tried };
+
+    // The document is written before the browser tries to exit, and stdout is a
+    // file rather than a pipe, so an attempt that hangs on the way out still
+    // leaves a complete dump behind. Recover that instead of failing the check.
+    if (hasDocument(result.stdout)) {
+      const fate = result.timedOut ? "a timeout" : `exit ${result.status}`;
+      return { ok: true, result, note: `recovered after ${fate} (${attempt.label})`, tried };
+    }
   }
   return { ok: false, result, tried };
 }
@@ -278,15 +292,13 @@ function hasHidden(dump, id) {
   return new RegExp(`id="${id}"[^>]*\\shidden`).test(dump);
 }
 
-async function main() {
-  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-check-"));
-  scratchDir = workdir;
-
-  // A throwaway profile keeps this independent of any browser the user already
-  // has open (a shared default profile can make a headless launch block).
-  // --disable-dev-shm-usage matters in containers, where /dev/shm is small.
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-profile-"));
-  const commonArgs = [
+// The flag set Puppeteer and Playwright use for headless CI, plus the container
+// flags. Without it, headless Chrome on Linux keeps background services alive --
+// GCM registration, the optimization guide's model loader, keychain and dbus
+// lookups -- and `--dump-dom` never reaches its exit condition. The GCM and
+// "TensorFlow Lite XNNPACK delegate" lines in the job's stderr were that.
+function browserArgs(profile) {
+  return [
     "--headless=new",
     "--disable-gpu",
     "--no-sandbox",
@@ -295,11 +307,39 @@ async function main() {
     `--user-data-dir=${profile}`,
     "--no-first-run",
     "--no-default-browser-check",
-    "--disable-extensions",
-    "--disable-component-update",
+    "--no-service-autorun",
     "--disable-background-networking",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-breakpad",
+    "--disable-client-side-phishing-detection",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-component-update",
+    "--disable-default-apps",
+    "--disable-domain-reliability",
+    "--disable-extensions",
+    "--disable-hang-monitor",
+    "--disable-ipc-flooding-protection",
+    "--disable-notifications",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
     "--disable-sync",
+    "--metrics-recording-only",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--disable-features=AudioServiceOutOfProcess,MediaRouter,OptimizationGuideModelDownloading,OptimizationHints,Translate,CalculateNativeWinOcclusion",
   ];
+}
+
+async function main() {
+  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-check-"));
+  scratchDir = workdir;
+
+  // A throwaway profile keeps this independent of any browser the user already
+  // has open (a shared default profile can make a headless launch block).
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-profile-"));
+  const commonArgs = browserArgs(profile);
 
   const browser = findBrowser();
   if (!browser) {
@@ -435,7 +475,18 @@ async function main() {
 }
 
 // Exported so the dump parsing and assertions can be tested without a browser.
-module.exports = { attribute, countClass, hasHidden, textOf, titleOf, findBrowser, healthCheck };
+module.exports = {
+  attribute,
+  browserArgs,
+  browserCandidates,
+  countClass,
+  findBrowser,
+  hasDocument,
+  hasHidden,
+  healthCheck,
+  textOf,
+  titleOf,
+};
 
 if (require.main === module) {
   main().catch((error) => {

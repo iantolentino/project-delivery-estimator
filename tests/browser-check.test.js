@@ -10,7 +10,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const HARNESS = path.join(__dirname, "..", "scripts", "browser-check.js");
-const { attribute, countClass, hasHidden, textOf, titleOf, findBrowser } = require(HARNESS);
+const { attribute, browserArgs, countClass, hasDocument, hasHidden, textOf, titleOf, findBrowser } = require(HARNESS);
 
 // Mirrors how Chrome serialises the real page: custom properties written through
 // the CSSOM show up in the dump, and the probe reports through data attributes.
@@ -96,4 +96,33 @@ test("findBrowser resolves without throwing", () => {
   const browser = findBrowser();
   assert.ok(browser === null || typeof browser === "string");
   if (typeof browser === "string") assert.ok(fs.existsSync(browser), `${browser} should exist`);
+});
+
+test("hasDocument accepts a complete dump and rejects a truncated one", () => {
+  assert.equal(hasDocument("<!DOCTYPE html><html><body>x</body></html>"), true);
+  assert.equal(hasDocument("<!DOCTYPE html><html><body>x</body></html>\n"), true);
+  assert.equal(hasDocument("<!DOCTYPE html><html><body>x"), false);
+  assert.equal(hasDocument(""), false);
+  assert.equal(hasDocument(null), false);
+  assert.equal(hasDocument("not a document"), false);
+});
+
+test("the browser args switch off the services that stop --dump-dom exiting", () => {
+  const args = browserArgs("/tmp/profile");
+  for (const flag of [
+    "--headless=new",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--password-store=basic",
+    "--use-mock-keychain",
+  ]) {
+    assert.ok(args.includes(flag), `the args should include ${flag}`);
+  }
+  assert.ok(args.includes("--user-data-dir=/tmp/profile"), "the throwaway profile must be used");
+  assert.ok(
+    args.some((arg) => arg.startsWith("--disable-features=") && arg.includes("OptimizationGuideModelDownloading")),
+    "the optimization guide downloads a model, which keeps the browser busy",
+  );
 });
