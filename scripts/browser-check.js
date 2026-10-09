@@ -31,6 +31,27 @@ const ARGS = new Set(process.argv.slice(2));
 const TAKE_SCREENSHOTS = ARGS.has("--screenshots");
 const REQUIRE_BROWSER = ARGS.has("--require-browser");
 
+const IN_ACTIONS = process.env.GITHUB_ACTIONS === "true";
+
+// GitHub surfaces these on the check run, so a failure explains itself through
+// the annotations API even when the job log is not readable.
+function annotate(message) {
+  if (!IN_ACTIONS) return;
+  const escaped = String(message).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+  console.log(`::error::${escaped}`);
+}
+
+// A browser's stderr tail is often the only clue when it refuses to start.
+function stderrTail(text, lines = 6) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .slice(-lines)
+    .join(" | ")
+    .slice(0, 900);
+}
+
 const CONTENT_TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -67,10 +88,9 @@ const PROBE = `
 })();
 `;
 
-function findBrowser() {
-  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) return process.env.CHROME_PATH;
-
-  const candidates = [
+function browserCandidates() {
+  return [
+    process.env.CHROME_PATH,
     process.env["PROGRAMFILES"] && path.join(process.env["PROGRAMFILES"], "Google/Chrome/Application/chrome.exe"),
     process.env["PROGRAMFILES(X86)"] && path.join(process.env["PROGRAMFILES(X86)"], "Google/Chrome/Application/chrome.exe"),
     process.env["PROGRAMFILES"] && path.join(process.env["PROGRAMFILES"], "Microsoft/Edge/Application/msedge.exe"),
@@ -80,19 +100,25 @@ function findBrowser() {
     "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
+    "/opt/google/chrome/chrome",
     "/snap/bin/chromium",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     "/Applications/Chromium.app/Contents/MacOS/Chromium",
   ].filter(Boolean);
+}
 
-  for (const candidate of candidates) {
+function findBrowser() {
+  for (const candidate of browserCandidates()) {
     if (fs.existsSync(candidate)) return candidate;
   }
 
   // Last resort: whatever is on PATH.
-  const which = spawnSync(process.platform === "win32" ? "where" : "which", ["google-chrome"], { encoding: "utf8" });
-  const found = which.status === 0 && which.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)[0];
-  return found && fs.existsSync(found) ? found : null;
+  for (const name of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
+    const which = spawnSync(process.platform === "win32" ? "where" : "which", [name], { encoding: "utf8" });
+    const found = which.status === 0 && which.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)[0];
+    if (found && fs.existsSync(found)) return found;
+  }
+  return null;
 }
 
 function startServer() {
@@ -179,17 +205,39 @@ function runBrowser(browser, args, timeoutMs = 45_000) {
 // `chrome --version` is the cheapest possible browser launch. If that does not
 // come back, nothing else will, so the check skips with a real diagnosis instead
 // of burning a timeout on every page state.
-function healthCheck(browser) {
-  const result = runBrowser(browser, ["--version"], 20_000);
+function healthCheck(browser, baseArgs = []) {
+  const result = runBrowser(browser, [...baseArgs, "--version"], 30_000);
+  const stderr = stderrTail(result.stderr);
   if (result.timedOut) {
-    return { ok: false, reason: `the browser did not report its version within ${result.timeoutMs / 1000}s, so it cannot start` };
+    return {
+      ok: false,
+      reason: `the browser did not report its version within ${result.timeoutMs / 1000}s, so it cannot start${stderr ? ` (stderr: ${stderr})` : ""}`,
+    };
   }
   if (result.status !== 0) {
-    return { ok: false, reason: `"--version" exited with code ${result.status}` };
+    return { ok: false, reason: `"--version" exited with code ${result.status}${stderr ? ` (stderr: ${stderr})` : ""}` };
   }
   const version = result.stdout.trim() || result.stderr.trim();
   if (!version) return { ok: false, reason: '"--version" produced no output' };
   return { ok: true, version };
+}
+
+// `--dump-dom` waits for the page to settle, and a machine under memory pressure
+// can stall there indefinitely. An explicit virtual time budget is tried first
+// and a plain dump second; whichever worked, and what the other did, is reported.
+function dumpDom(browser, baseArgs, url) {
+  const attempts = [
+    { label: "with --virtual-time-budget", args: [...baseArgs, "--virtual-time-budget=4000", "--dump-dom", url] },
+    { label: "plain --dump-dom", args: [...baseArgs, "--dump-dom", url] },
+  ];
+  const tried = [];
+  let result = null;
+  for (const attempt of attempts) {
+    result = runBrowser(browser, attempt.args, 45_000);
+    tried.push(`${attempt.label} -> ${result.timedOut ? "timed out" : `exit ${result.status}`}`);
+    if (!result.timedOut && result.status === 0) return { ok: true, result, note: attempt.label, tried };
+  }
+  return { ok: false, result, tried };
 }
 
 const failures = [];
@@ -200,6 +248,7 @@ function check(label, condition, detail) {
   } else {
     console.log(`  FAIL  ${label}${detail ? ` — ${detail}` : ""}`);
     failures.push(label);
+    annotate(`${label}${detail ? ` — ${detail}` : ""}`);
   }
 }
 
@@ -230,18 +279,45 @@ function hasHidden(dump, id) {
 }
 
 async function main() {
+  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-check-"));
+  scratchDir = workdir;
+
+  // A throwaway profile keeps this independent of any browser the user already
+  // has open (a shared default profile can make a headless launch block).
+  // --disable-dev-shm-usage matters in containers, where /dev/shm is small.
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-profile-"));
+  const commonArgs = [
+    "--headless=new",
+    "--disable-gpu",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--hide-scrollbars",
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-component-update",
+    "--disable-background-networking",
+    "--disable-sync",
+  ];
+
   const browser = findBrowser();
   if (!browser) {
+    const looked = browserCandidates().join(", ");
+    const reason = `no Chromium browser found. Looked for: ${looked}, then google-chrome/chromium on PATH.`;
+    annotate(reason);
     if (REQUIRE_BROWSER) {
-      console.error("No Chromium browser found and --require-browser was given.");
+      console.error(`FAILED: ${reason}`);
       process.exit(1);
     }
-    console.log("SKIP: no Chromium browser found (set CHROME_PATH to run this check).");
+    console.log(`SKIP: ${reason}`);
     return;
   }
-  const health = healthCheck(browser);
+
+  const health = healthCheck(browser, ["--no-sandbox", "--disable-dev-shm-usage"]);
   if (!health.ok) {
     const message = `browser is not usable: ${health.reason}`;
+    annotate(`${message} (resolved from ${browser})`);
     if (REQUIRE_BROWSER) {
       console.error(`FAILED: ${message}`);
       process.exit(1);
@@ -254,8 +330,6 @@ async function main() {
 
   const { server, port } = await startServer();
   const base = `http://127.0.0.1:${port}/`;
-  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-check-"));
-  scratchDir = workdir;
 
   const brief = "A web-based inventory and sales system for three branches, with user roles, purchase orders, barcode scanning, reports, email notifications, and accounting integration.";
   const demo = Estimate.demoAnalysis("Branch Inventory System", brief);
@@ -272,23 +346,6 @@ async function main() {
     analysis: demo,
   })}`;
 
-  // A throwaway profile keeps this independent of any browser the user already
-  // has open (a shared default profile can make a headless launch block).
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-browser-profile-"));
-  const commonArgs = [
-    "--headless=new",
-    "--disable-gpu",
-    "--no-sandbox",
-    "--hide-scrollbars",
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-extensions",
-    "--disable-component-update",
-    "--disable-background-networking",
-    "--disable-sync",
-    "--virtual-time-budget=4000",
-  ];
   const cases = [
     { label: "intake page", url: base, rows: 12, title: "New System — Delivery Timeline", outputHidden: true },
     { label: "shared link", url: base + shared, rows: 15, title: "Branch Inventory System — Delivery Timeline", outputHidden: false },
@@ -297,19 +354,24 @@ async function main() {
   try {
     for (const testCase of cases) {
       console.log(`\n${testCase.label}: ${testCase.url.slice(0, 80)}${testCase.url.length > 80 ? "…" : ""}`);
-      const result = runBrowser(browser, [...commonArgs, "--dump-dom", testCase.url]);
-      if (result.timedOut) {
-        const detail = `the browser did not exit within ${result.timeoutMs / 1000}s`;
+      const outcome = dumpDom(browser, commonArgs, testCase.url);
+      if (!outcome.ok) {
+        const why = outcome.result.timedOut ? "never exited" : `exited with code ${outcome.result.status}`;
+        const err = stderrTail(outcome.result.stderr);
+        const detail = `the browser ${why} (${outcome.tried.join("; ")})${err ? ` (stderr: ${err})` : ""}`;
         if (REQUIRE_BROWSER) {
           check(`${testCase.label}: browser produced a DOM dump`, false, detail);
         } else {
-          console.log(`  SKIP  ${detail}; skipping the remaining checks for this page`);
+          console.log(`  SKIP  ${detail}`);
           skips.push(`${testCase.label}: ${detail}`);
         }
         continue;
       }
-      const dump = result.stdout;
-      const stderr = result.stderr;
+      if (outcome.note !== "with --virtual-time-budget") {
+        console.log(`  note  dumped ${outcome.note} (${outcome.tried.join("; ")})`);
+      }
+      const dump = outcome.result.stdout;
+      const stderr = outcome.result.stderr;
 
       check(`title is "${testCase.title}"`, titleOf(dump) === testCase.title, `got ${JSON.stringify(titleOf(dump))}`);
 
@@ -345,8 +407,9 @@ async function main() {
       if (TAKE_SCREENSHOTS) {
         for (const [name, size] of [["desktop", "1500,2400"], ["mobile", "390,1800"]]) {
           const file = path.join(workdir, `${testCase.label.replace(/\s+/g, "-")}-${name}.png`);
-          runBrowser(browser, [...commonArgs, `--window-size=${size}`, `--screenshot=${file}`, testCase.url]);
+          const shot = runBrowser(browser, [...commonArgs, "--virtual-time-budget=4000", `--window-size=${size}`, `--screenshot=${file}`, testCase.url]);
           if (fs.existsSync(file)) console.log(`  shot  ${file}`);
+          else console.log(`  shot  ${name} failed: ${shot.timedOut ? "timed out" : `exit ${shot.status}`}`);
         }
       }
     }
@@ -363,9 +426,9 @@ async function main() {
     process.exit(1);
   }
   if (skips.length) {
-    console.log(`INCOMPLETE: ${skips.length} page state(s) skipped because the browser never exited.`);
+    console.log(`INCOMPLETE: ${skips.length} page state(s) skipped because the browser never produced a dump.`);
     for (const skip of skips) console.log(`  - ${skip}`);
-    console.log("Re-run on a machine with more free memory, or pass --require-browser to fail instead.");
+    console.log("Pass --require-browser to turn this into a failure.");
     return;
   }
   console.log(`PASSED: browser check on ${cases.length} page states.`);
