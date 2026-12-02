@@ -37,7 +37,17 @@
       <div class="ai-actions">
         <button class="button primary" id="analyzeProject" type="button">Analyze project</button>
         <button class="button" id="demoAnalysis" type="button">Try demo analysis</button>
+        <button class="button key-button" id="addAiKey" type="button" aria-expanded="false" aria-controls="aiKeyPanel">Add AI key</button>
         <span class="status" id="aiStatus" role="status" aria-live="polite"></span>
+      </div>
+      <div class="ai-key-panel" id="aiKeyPanel" hidden>
+        <label for="aiKeyInput">Google Gemini API key</label>
+        <div class="ai-key-row">
+          <input id="aiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="Paste a new Gemini API key">
+          <button class="button primary" id="saveAiKey" type="button">Save key</button>
+          <button class="button" id="removeAiKey" type="button" hidden>Remove saved key</button>
+        </div>
+        <p class="chart-note" id="aiKeyNote">Use this if the analysis stops working. The key is kept in this browser only, never shown on the page, and used instead of the server key.</p>
       </div>
       </div>
       <div class="ai-result" id="aiResult" hidden>

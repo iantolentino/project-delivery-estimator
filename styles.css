@@ -742,3 +742,13 @@
     .outcomes { gap: 8px; margin-top: 10px; }
     .outcome-panel { padding: 12px; }
   }
+
+/* Add AI key: small backup key panel */
+.key-button { font-size: 0.85em; }
+.key-button.has-key::before { content: "✓ "; color: var(--accent); }
+.ai-key-panel { margin-top: 12px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); }
+.ai-key-panel label { display: block; font-weight: 600; margin-bottom: 6px; }
+.ai-key-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ai-key-row input { flex: 1 1 240px; min-width: 0; }
+.ai-key-panel .chart-note { margin: 8px 0 0; }
+.ai-key-panel .chart-note.warn { color: #b45309; }

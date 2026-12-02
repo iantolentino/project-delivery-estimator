@@ -350,10 +350,15 @@
           headers: { "Content-Type": "application/json", "Accept": "application/json" },
           body: JSON.stringify({
             project_name: projectName,
-            description
+            description,
+            ...(savedAiKey() ? { gemini_key: savedAiKey() } : {})
           })
         });
         const result = await response.json();
+        if (!response.ok && result.code === "invalid_key" && savedAiKey()) {
+          // The saved backup key was rejected (expired or revoked): forget it and ask for a new one.
+          forgetAiKey("Your saved Gemini key no longer works — it may have expired. Paste a new key.");
+        }
         if (!response.ok) throw new Error(result.error || "Analysis failed.");
 
         applyAnalysis(result);
@@ -550,6 +555,55 @@
 
     controls.forEach((control) => control.addEventListener("input", render));
     document.querySelectorAll('input[name="tier"]').forEach((control) => control.addEventListener("change", render));
+    // ---------- Add AI key (backup Gemini key, kept in this browser only) ----------
+    const AI_KEY_STORE = "pde_gemini_key";
+    function savedAiKey() {
+      try { return localStorage.getItem(AI_KEY_STORE) || ""; } catch (error) { return ""; }
+    }
+    function showAiKeyState(message, warn) {
+      const has = Boolean(savedAiKey());
+      $("addAiKey").classList.toggle("has-key", has);
+      $("addAiKey").textContent = has ? "AI key saved" : "Add AI key";
+      $("removeAiKey").hidden = !has;
+      $("aiKeyInput").placeholder = has ? "Paste a new key to replace the saved one" : "Paste a new Gemini API key";
+      $("aiKeyNote").classList.toggle("warn", Boolean(warn));
+      $("aiKeyNote").textContent = message || (has
+        ? "A key is saved in this browser and is used instead of the server key. It is never shown on the page."
+        : "Use this if the analysis stops working. The key is kept in this browser only, never shown on the page, and used instead of the server key.");
+    }
+    function forgetAiKey(message) {
+      try { localStorage.removeItem(AI_KEY_STORE); } catch (error) { /* storage blocked */ }
+      $("aiKeyPanel").hidden = false;
+      $("addAiKey").setAttribute("aria-expanded", "true");
+      showAiKeyState(message, true);
+    }
+    $("addAiKey").addEventListener("click", () => {
+      const open = $("aiKeyPanel").hidden;
+      $("aiKeyPanel").hidden = !open;
+      $("addAiKey").setAttribute("aria-expanded", String(open));
+      if (open) $("aiKeyInput").focus();
+    });
+    $("saveAiKey").addEventListener("click", () => {
+      const key = $("aiKeyInput").value.trim();
+      if (!key) {
+        showAiKeyState("Paste a Gemini API key first.", true);
+        $("aiKeyInput").focus();
+        return;
+      }
+      try { localStorage.setItem(AI_KEY_STORE, key); } catch (error) {
+        showAiKeyState("This browser blocked saving the key.", true);
+        return;
+      }
+      $("aiKeyInput").value = "";
+      showAiKeyState("Key saved. Analyze project now uses it.");
+    });
+    $("aiKeyInput").addEventListener("keydown", (event) => { if (event.key === "Enter") $("saveAiKey").click(); });
+    $("removeAiKey").addEventListener("click", () => {
+      try { localStorage.removeItem(AI_KEY_STORE); } catch (error) { /* storage blocked */ }
+      showAiKeyState("Saved key removed. The server key is used again.");
+    });
+    showAiKeyState();
+
     $("analyzeProject").addEventListener("click", analyzeProject);
     $("exportPng").addEventListener("click", exportPng);
     $("demoAnalysis").addEventListener("click", runDemoAnalysis);

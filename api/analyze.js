@@ -116,7 +116,13 @@ module.exports = async function handler(request, response) {
     return send(response, 422, { error: "Describe the project using 10 to 5,000 characters." });
   }
 
-  const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+  // Optional backup key from the page's "Add AI key" button. Used for this one
+  // request only; never stored or logged.
+  const visitorKey = typeof body.gemini_key === "string" ? body.gemini_key.trim() : "";
+  if (visitorKey && (visitorKey.length > 200 || !/^[A-Za-z0-9_\-.]+$/.test(visitorKey))) {
+    return send(response, 401, { error: "That Gemini API key is not valid. Paste a new key.", code: "invalid_key" });
+  }
+  const apiKey = visitorKey || String(process.env.GEMINI_API_KEY || "").trim();
   const model = String(process.env.GEMINI_MODEL || "gemini-3.6-flash").trim();
   if (!apiKey) {
     return send(response, 503, { error: "Gemini is not configured on the server." });
@@ -187,6 +193,9 @@ Return concise, client-safe language in the requested JSON schema.`;
       console.error("Gemini analysis failed", geminiResponse.status, detail);
       if (geminiResponse.status === 429) {
         return send(response, 502, { error: "Gemini quota or rate limit reached. Please try again later." });
+      }
+      if (visitorKey && (geminiResponse.status === 401 || geminiResponse.status === 403 || (geminiResponse.status === 400 && /api.?key/i.test(detail)))) {
+        return send(response, 401, { error: "Gemini rejected your saved API key. Paste a new key.", code: "invalid_key" });
       }
       if (geminiResponse.status === 401 || geminiResponse.status === 403) {
         return send(response, 502, { error: "Gemini rejected the API key. Check GEMINI_API_KEY for this deployment." });

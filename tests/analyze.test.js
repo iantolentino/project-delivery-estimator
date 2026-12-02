@@ -384,3 +384,78 @@ test("the response carries the no-store and nosniff headers", async () => {
     restore();
   }
 });
+
+// ---------- Backup key from the page's "Add AI key" button ----------
+
+test("uses the visitor's saved key instead of the server key", async () => {
+  const handler = freshHandler();
+  const { calls, restore } = stubFetch(() => okResponse(geminiBody()));
+  try {
+    const response = mockResponse();
+    await handler(mockRequest({ body: { ...VALID_BODY, gemini_key: "AIzaVisitorKey_123-abc" } }), response);
+    assert.equal(response.statusCode, 200);
+    assert.equal(calls[0].options.headers["x-goog-api-key"], "AIzaVisitorKey_123-abc");
+    assert.equal(calls[0].body.gemini_key, undefined, "the key is never forwarded in the Gemini body");
+  } finally {
+    restore();
+  }
+});
+
+test("works with a visitor key even when the server key is missing", async () => {
+  const saved = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
+  const handler = freshHandler();
+  const { calls, restore } = stubFetch(() => okResponse(geminiBody()));
+  try {
+    const response = mockResponse();
+    await handler(mockRequest({ body: { ...VALID_BODY, gemini_key: "AIzaVisitorKey" } }), response);
+    assert.equal(response.statusCode, 200);
+    assert.equal(calls.length, 1);
+  } finally {
+    restore();
+    process.env.GEMINI_API_KEY = saved;
+  }
+});
+
+test("reports a rejected visitor key as invalid_key so the page asks for a new one", async () => {
+  for (const [status, message] of [[401, "unauthorized"], [403, "forbidden"], [400, "API key not valid. Please pass a valid API key."]]) {
+    const handler = freshHandler();
+    const { restore } = stubFetch(() => errorResponse(status, { error: { message } }));
+    try {
+      const response = mockResponse();
+      await handler(mockRequest({ body: { ...VALID_BODY, gemini_key: "AIzaExpiredKey" } }), response);
+      assert.equal(response.statusCode, 401, `status ${status}`);
+      assert.equal(response.payload.code, "invalid_key");
+      assert.doesNotMatch(JSON.stringify(response.payload), /AIzaExpiredKey/);
+    } finally {
+      restore();
+    }
+  }
+});
+
+test("rejects a malformed visitor key without calling Gemini", async () => {
+  const handler = freshHandler();
+  const { calls, restore } = stubFetch(() => okResponse(geminiBody()));
+  try {
+    const response = mockResponse();
+    await handler(mockRequest({ body: { ...VALID_BODY, gemini_key: "bad key <script>" } }), response);
+    assert.equal(response.statusCode, 401);
+    assert.equal(response.payload.code, "invalid_key");
+    assert.equal(calls.length, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("a bad server key (no visitor key) keeps the original error", async () => {
+  const handler = freshHandler();
+  const { restore } = stubFetch(() => errorResponse(401, { error: { message: "unauthorized" } }));
+  try {
+    const response = mockResponse();
+    await handler(mockRequest({ body: VALID_BODY }), response);
+    assert.equal(response.statusCode, 502);
+    assert.equal(response.payload.code, undefined);
+  } finally {
+    restore();
+  }
+});
