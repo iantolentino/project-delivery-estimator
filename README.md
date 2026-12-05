@@ -11,7 +11,7 @@ The API key is used only by the serverless function and is never included in bro
 
 ## Local demo mode
 
-"Try demo analysis" runs a built-in heuristic analyzer entirely in the browser, so the estimator works without `GEMINI_API_KEY` — useful for local testing and previews. Demo results are labeled **Demo** in the UI; the serverless function is still required for real Gemini analyses.
+"Try demo analysis" runs a built-in heuristic analyzer entirely in the browser, so the estimator works without `GEMINI_API_KEY` — useful for local testing and previews. Demo results are labeled **Demo** in the UI; the serverless function is still required for real Gemini analyses. 
 
 ## Shareable links and export
  
